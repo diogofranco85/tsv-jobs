@@ -1,0 +1,49 @@
+// Run explicitly against a disposable database with the sibling tsv-pg checkout.
+import "../tsv-pg/index.tsv"
+import { TDBC } from "tsv:tdbc"
+import process from "tsv:process"
+import { expect } from "tsv:test"
+import { PostgresJobStore } from "./postgres"
+import { Job } from "./domain"
+
+async function verify(): Promise<void> {
+  const url = process.env.get("TSV_TEST_DATABASE_URL") ?? ""
+  await using a = await TDBC.connect(url)
+  await using b = await TDBC.connect(url)
+  const store = new PostgresJobStore(b)
+  await store.init()
+  await b.exec("set statement_timeout='3s'")
+  const q = (await b.rows("select gen_random_uuid()::text as q"))[0].str("q")
+  const j: Job = { queue: q, id: "a'?", payload: "':?", due: 10, maxAttempts: 2, backoff: 4 }
+  await store.put(j)
+  await store.put({ ...j, id: "b" })
+  expect(await store.claim(q, 9, 5)).toBe(null)
+  await a.exec("begin")
+  await a.rows("select id from tsv_jobs where queue=? and id=? for update", [q, j.id])
+  const other = await store.claim(q, 10, 5)
+  if (other === null) { throw new Error("missed unlocked row") }
+  expect(other.id).toBe("b")
+  expect(await store.settle(other, -1)).toBe(true)
+  await a.exec("rollback")
+  const old = await store.claim(q, 10, 5)
+  if (old === null) { throw new Error("missed first delivery") }
+  expect(old.payload).toBe(j.payload)
+  expect(await store.claim(q, 14, 5)).toBe(null)
+  const retry = await store.claim(q, 15, 5)
+  if (retry === null) { throw new Error("missed redelivery") }
+  expect(retry.attempt).toBe(2)
+  expect(await store.settle(old, null)).toBe(false)
+  expect(await store.settle(retry, null)).toBe(true)
+  await store.put(j)
+  const fresh = await store.claim(q, 16, 5)
+  if (fresh === null) { throw new Error("missed reused ID") }
+  expect(fresh.attempt).toBe(old.attempt)
+  expect(await store.settle(old, -1)).toBe(false)
+  expect(await store.settle(fresh, 30)).toBe(true)
+  expect(await store.claim(q, 29, 5)).toBe(null)
+  const last = await store.claim(q, 30, 5)
+  if (last === null) { throw new Error("missed scheduled retry") }
+  expect(await store.claim(q, 35, 5)).toBe(null)
+  await b.run("delete from tsv_jobs where queue=?", [q])
+}
+await verify()

@@ -1,0 +1,45 @@
+import { expect } from "tsv:test"
+import { randomUUID } from "tsv:crypto"
+import { connectRedis } from "../tsv-redis/index"
+import { RedisJobStore } from "./redis"
+import { Job } from "./domain"
+
+// Run against a standalone Redis on 127.0.0.1:16379 (same fixture as tsv-redis).
+async function checkRedis(): Promise<void> {
+  const c = await connectRedis({host: "127.0.0.1", port: 16379})
+  const q = randomUUID()
+  try {
+    const store = new RedisJobStore(async (args: string[]) => (await c.command(args)).text)
+    const job: Job = {id: "id", queue: q, payload: "opaque\n\"", due: 10, maxAttempts: 2, backoff: 3}
+    await store.put(job)
+    expect(await store.claim(q, 9, 5) === null).toBe(true)
+    const first = await store.claim(q, 10, 5)
+    if (first === null) { throw new Error("Missing first delivery") }
+    expect(first.payload).toBe(job.payload)
+    expect(await store.claim(q, 14, 5) === null).toBe(true)
+    const second = await store.claim(q, 15, 5)
+    if (second === null) { throw new Error("Missing redelivery") }
+    expect(second.attempt).toBe(2)
+    expect(await store.settle(first, null)).toBe(false)
+    expect(await store.settle(second, null)).toBe(true)
+    await store.put(job)
+    const reused = await store.claim(q, 20, 5)
+    if (reused === null) { throw new Error("Missing replacement") }
+    expect(reused.attempt).toBe(first.attempt)
+    expect(reused.token !== first.token).toBe(true)
+    expect(await store.settle(first, -1)).toBe(false)
+    expect(await store.settle(reused, 30)).toBe(true)
+    expect(await store.claim(q, 29, 5) === null).toBe(true)
+    const retry = await store.claim(q, 30, 5)
+    if (retry === null) { throw new Error("Missing retry") }
+    expect(retry.due).toBe(30)
+    expect(await store.claim(q, 35, 5) === null).toBe(true)
+    expect(await store.settle(retry, null)).toBe(false)
+    let duplicate = false
+    try { await store.put(job) } catch (e) { duplicate = e.message === "Duplicate job ID: id" }
+    expect(duplicate).toBe(true)
+  } finally {
+    try { await c.command(["DEL", "tsv-jobs:data:" + q, "tsv-jobs:due:" + q]) } finally { c.close() }
+  }
+}
+await checkRedis()

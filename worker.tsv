@@ -1,0 +1,57 @@
+import { sleep, taskGroup } from "tsv:flow"
+import { JobStore, Delivery, Job, retryDue } from "./domain"
+
+function integer(value: number, min: number, name: string): void {
+  if (!(value >= min && value <= 9007199254740991 && value === Math.floor(value))) { throw new Error("invalid " + name) }
+}
+
+/** At-least-once queue. Handlers must tolerate repeated deliveries. */
+export class JobQueue {
+  private now: () => number = () => Date.now()
+  constructor(private store: JobStore, private queue: string, clock?: () => number) {
+    if (clock !== null) { this.now = clock }
+    if (queue.trim() === "") { throw new Error("empty queue") }
+  }
+
+  /** Schedule an opaque payload; defaults to immediate delivery, three attempts and 1s initial backoff. */
+  async enqueue(id: string, payload: string, delayMs: number = 0, maxAttempts: number = 3, backoff: number = 1000): Promise<void> {
+    if (id.trim() === "") { throw new Error("empty job id") }
+    integer(delayMs, 0, "delayMs")
+    integer(maxAttempts, 1, "maxAttempts")
+    integer(backoff, 0, "backoff")
+    const due = this.now() + delayMs
+    integer(due, 0, "due")
+    const job: Job = { id, payload, queue: this.queue, due, maxAttempts, backoff }
+    await this.store.put(job)
+  }
+
+  /** Stop intake on abort or storage error; join every started claim, handler and settlement before returning or throwing. */
+  async run(handle: (job: Delivery) => Promise<void>, signal: AbortSignal, concurrency: number = 1, leaseMs: number = 30000, pollMs: number = 100): Promise<void> {
+    integer(concurrency, 1, "concurrency")
+    integer(leaseMs, 1, "leaseMs")
+    integer(pollMs, 1, "pollMs")
+    const stop = new AbortController()
+    const hook = signal.onAbort(() => stop.abort())
+    defer signal.offAbort(hook)
+    await taskGroup(async (g) => {
+      for (let i = 0; i < concurrency && !stop.signal.aborted; i++) {
+        g.spawn(async (s) => {
+          try {
+            while (!stop.signal.aborted) {
+              const job = await this.store.claim(this.queue, this.now(), leaseMs)
+              if (job === null) {
+                try { await sleep(pollMs, stop.signal) } catch (e) { if (!stop.signal.aborted) { throw e } }
+                continue
+              }
+              let due: number | null = null
+              try { await handle(job) } catch (e) {
+                due = retryDue(job, this.now())
+              }
+              await this.store.settle(job, due)
+            }
+          } catch (e) { stop.abort(); throw e }
+        })
+      }
+    })
+  }
+}

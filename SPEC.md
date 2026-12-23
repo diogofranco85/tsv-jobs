@@ -1,0 +1,3 @@
+# Jobs 0.1
+
+The queue schedules opaque string payloads. Job IDs are unique within a queue. A worker claims a due job with a finite lease, increments its attempt and receives a fresh token. Settlement checks the token, not just the attempt number: an ID may be reused after success. Success removes the job; failure reschedules it with capped exponential backoff or retains a terminal failed job. Expired leases allow redelivery up to the attempt limit. Delivery is at least once: handlers must tolerate duplicates. Concurrency is bounded per running queue worker, not across processes. Abort stops intake and drains active handlers. Test domain policy without infrastructure and test durable transitions separately.

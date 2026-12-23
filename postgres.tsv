@@ -1,0 +1,44 @@
+import { Connection } from "tsv:tdbc"
+import { Delivery, Job, JobStore } from "./domain"
+
+/** PostgreSQL job storage. Supply a caller-owned connection with a stable search_path. */
+export class PostgresJobStore implements JobStore {
+  private db: Connection
+  constructor(db: Connection) { this.db = db }
+
+  /** Create the durable table in the current schema before starting workers. */
+  async init(): Promise<void> {
+    await this.db.exec(`create table if not exists tsv_jobs (
+      queue text not null, id text not null, payload text not null, due float8 not null,
+      max_attempts int not null check (max_attempts > 0), backoff float8 not null,
+      attempt int not null default 0, lease_until float8, token uuid, primary key(queue,id))`)
+  }
+
+  /** Insert a job; duplicate outstanding IDs in the same queue raise a unique violation. */
+  async put(job: Job): Promise<void> {
+    await this.db.run("insert into tsv_jobs(queue,id,payload,due,max_attempts,backoff) values (?,?,?,?,?,?)",
+      [job.queue, job.id, job.payload, job.due, job.maxAttempts, job.backoff])
+  }
+
+  /** Lock and lease one available row without waiting for competing claimers. */
+  async claim(queue: string, now: number, leaseMs: number): Promise<Delivery | null> {
+    const rows = await this.db.rows(`with candidate as (
+      select queue,id from tsv_jobs where queue=? and due>=0 and attempt<max_attempts
+      and coalesce(lease_until,due)<=? order by coalesce(lease_until,due),id limit 1 for update skip locked)
+      update tsv_jobs j set attempt=j.attempt+1, lease_until=?, token=gen_random_uuid()
+      from candidate c where j.queue=c.queue and j.id=c.id returning j.*`, [queue, now, now + leaseMs])
+    if (rows.length === 0) { return null }
+    const r = rows[0]
+    return { id: r.str("id"), queue: r.str("queue"), payload: r.str("payload"), due: r.num("due"), maxAttempts: r.num("max_attempts"), backoff: r.num("backoff"), attempt: r.num("attempt"), token: r.str("token") }
+  }
+
+  /** Delete on success, otherwise retry or retain terminal failure. Stale deliveries return false. */
+  async settle(job: Delivery, nextDue: number | null): Promise<boolean> {
+    const fence = " where queue=? and id=? and attempt=? and token::text=? returning id"
+    if (nextDue === null) {
+      return (await this.db.rows("delete from tsv_jobs" + fence, [job.queue, job.id, job.attempt, job.token])).length === 1
+    }
+    return (await this.db.rows("update tsv_jobs set due=?, token=null, lease_until=null" + fence,
+      [nextDue, job.queue, job.id, job.attempt, job.token])).length === 1
+  }
+}

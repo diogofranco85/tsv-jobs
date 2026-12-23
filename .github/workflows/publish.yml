@@ -1,0 +1,29 @@
+name: Publish
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+  packages: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: package }
+      - uses: actions/checkout@v4
+        with:
+          repository: diogofranco85/tsx-vm
+          path: toolchain
+          token: ${{ secrets.TSX_VM_TOKEN || github.token }}
+      - uses: actions/setup-go@v5
+        with: { go-version-file: toolchain/go.mod }
+      - run: make -C toolchain build
+      - working-directory: package
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version tsv.package.json)"
+          ../toolchain/bin/tsv test .
+      - working-directory: package
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ../toolchain/bin/tsv publish --tag latest

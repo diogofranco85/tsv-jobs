@@ -1,0 +1,27 @@
+/** Stored schedule. Times and backoff are milliseconds; maxAttempts includes the initial run. */
+export interface Job {
+  readonly id: string
+  readonly queue: string
+  readonly payload: string
+  readonly due: number
+  readonly maxAttempts: number
+  readonly backoff: number
+}
+
+/** Delivery token. Never acknowledge a different attempt for the same job. */
+export interface Delivery extends Job { readonly attempt: number; readonly token: string }
+
+/** Next eligible time after a failed delivery, or -1 when its attempt budget is spent. */
+export function retryDue(job: Delivery, now: number): number {
+  if (job.attempt >= job.maxAttempts) { return -1 }
+  // At integer millisecond precision, 2^16 already exceeds the one-minute cap.
+  return now + Math.min(60000, job.backoff * Math.pow(2, Math.min(16, job.attempt - 1)))
+}
+
+/** Atomic storage boundary. A duplicate outstanding ID is rejected. */
+export interface JobStore {
+  put(job: Job): Promise<void>
+  claim(queue: string, now: number, leaseMs: number): Promise<Delivery | null>
+  /** Null removes a successful job; a negative due time marks terminal failure. */
+  settle(job: Delivery, nextDue: number | null): Promise<boolean>
+}

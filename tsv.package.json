@@ -1,0 +1,6 @@
+{
+  "name": "diogofranco85/tsv-jobs",
+  "version": "0.1.0",
+  "repository": "ghcr.io/diogofranco85/tsv-jobs",
+  "tsv": { "outDir": "./dist", "dependencies": {} }
+}

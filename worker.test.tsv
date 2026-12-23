@@ -1,0 +1,79 @@
+import { test, expect } from "tsv:test"
+import { Channel } from "tsv:flow"
+import { Job, Delivery, JobStore } from "./domain"
+import { JobQueue } from "./worker"
+
+class Store implements JobStore {
+  jobs: Job[] = []
+  claims = 0
+  settled: (number | null)[] = []
+  stop = new AbortController()
+  attempt = 1
+  failClaim = false
+  failSettle = false
+  async put(job: Job): Promise<void> { this.jobs.push(job) }
+  async claim(queue: string, now: number, lease: number): Promise<Delivery | null> {
+    this.claims++
+    if (this.failClaim && this.claims === 2) { throw new Error("claim error") }
+    const token = String(this.claims)
+    const job: Delivery = { id: token, token, queue, due: now, payload: "", backoff: 10, maxAttempts: 40, attempt: this.attempt }
+    return job
+  }
+  async settle(job: Delivery, due: number | null): Promise<boolean> {
+    this.settled.push(due)
+    this.stop.abort()
+    if (this.failSettle) { throw new Error("settle error") }
+    return false
+  }
+}
+
+test("enqueue validates before put and applies defaults", async () => {
+  const store = new Store()
+  const queue = new JobQueue(store, "mail", () => 100)
+  await queue.enqueue("id", "")
+  const job = store.jobs[0]
+  expect(job.due).toBe(100)
+  expect(job.backoff).toBe(1000)
+  expect(job.maxAttempts).toBe(3)
+  try { await queue.enqueue("bad", "", 0, 1.5) } catch (e) { expect(e.message).toBe("invalid maxAttempts") }
+  expect(store.jobs.length).toBe(1)
+})
+
+test("backoff doubles, caps, then marks terminal failure", async () => {
+  for (const attempt of [1, 2, 39, 40]) {
+    const store = new Store()
+    store.attempt = attempt
+    await new JobQueue(store, "q", () => 100).run(async (job) => { throw new Error("handler") }, store.stop.signal)
+    expect(store.settled[0]).toBe(attempt === 1 ? 110 : attempt === 2 ? 120 : attempt === 39 ? 60100 : -1)
+  }
+})
+
+test("abort drains both occupied slots without another claim", async () => {
+  const store = new Store()
+  const entered = Channel.unbounded<number>()
+  const release = Channel.unbounded<number>()
+  const running = new JobQueue(store, "q").run(async (job) => {
+    await entered.send(1)
+    await release.receive()
+  }, store.stop.signal, 2)
+  await entered.receive()
+  await entered.receive()
+  store.stop.abort()
+  release.close()
+  await running
+  expect(store.claims).toBe(2)
+  expect(store.settled.length).toBe(2)
+  expect(store.settled[0]).toBe(null)
+})
+
+test("storage errors propagate after outstanding deliveries settle", async () => {
+  for (const claim of [true, false]) {
+    const store = new Store()
+    store.failClaim = claim
+    store.failSettle = !claim
+    let message = ""
+    try { await new JobQueue(store, "q").run(async (job) => {}, store.stop.signal, claim ? 2 : 1) } catch (e) { message = e.message }
+    expect(message).toBe(claim ? "claim error" : "settle error")
+    expect(store.settled.length).toBe(1)
+  }
+})
